@@ -1951,6 +1951,21 @@ class PluginParamsCollector: public CfgElement
       }
   };
 
+// Silently absorbs any named element and its attributes without side effects.
+// Used by PluginScanDef to suppress "definition of 'X' is not used" warnings
+// for section sub-elements we intentionally skip during a plugin-only scan.
+class NullElement: public CfgElement
+  {
+  public:
+    NullElement(const string &name): CfgElement(name) {}
+
+    rc_ptr<CfgAttributeMap> start_attributes(ostream &cfglog,
+      const string &name) override
+      {
+        return NULL;  // silently absorb all attributes
+      }
+  };
+
 // Matches the [seedlink] section, absorbs global attributes silently (returns
 // NULL from start_attributes so they are skipped without warnings), and
 // exposes only the plugin sub-elements for collection.
@@ -1978,6 +1993,7 @@ class PluginScanDef: public CfgElement
         if(strcasecmp(daemon_name.c_str(), name.c_str())) return NULL;
         rc_ptr<CfgElementMap> elms = new CfgElementMap;
         elms->add_item(PluginParamsCollector(result));
+        elms->add_item(NullElement("station"));  // suppress "not used" warnings
         return elms;
       }
   };
