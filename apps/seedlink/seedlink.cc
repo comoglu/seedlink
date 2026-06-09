@@ -107,7 +107,14 @@ const char *const help_message =
     "-D, --daemon                  Daemon mode\n"
     "-f, --config-file=FILE        Alternative configuration file\n"
     "-V, --version                 Show version information\n"
-    "-h, --help                    Show this help message\n";
+    "-h, --help                    Show this help message\n"
+    "\n"
+    "Signals:\n"
+    "  SIGHUP   Hot-reload: re-read plugin stanzas from seedlink.ini and\n"
+    "           start/stop/restart only the plugins that changed. The server\n"
+    "           and all client connections stay up.\n"
+    "  SIGUSR1  Restart all plugins unconditionally (previous SIGHUP behaviour).\n"
+    "  SIGTERM  Terminate.\n";
 #else
 const char *const opterr_message = "Try `%s -h' for more information\n";
 const char *const help_message =
@@ -117,7 +124,12 @@ const char *const help_message =
     "-D             Daemon mode\n"
     "-f FILE        Alternative configuration file\n"
     "-V             Show version information\n"
-    "-h             Show this help message\n";
+    "-h             Show this help message\n"
+    "\n"
+    "Signals:\n"
+    "  SIGHUP   Hot-reload plugin configuration (start/stop/restart changed plugins).\n"
+    "  SIGUSR1  Restart all plugins unconditionally (previous SIGHUP behaviour).\n"
+    "  SIGTERM  Terminate.\n";
 #endif
 
 string network_id;
@@ -156,6 +168,8 @@ string daemon_name;
 int verbosity = 0;
 bool daemon_mode = false, daemon_init = false;
 rc_ptr<ConnectionManager> connectionManager;
+string config_file_path;
+map<string, rc_ptr<StreamProcessorSpec> > g_sproc_defs;
 
 //*****************************************************************************
 // Exceptions
@@ -280,7 +294,7 @@ class PluginPartner
 class Plugin
   {
   private:
-    const string cmdline;
+    string cmdline;
     pid_t pid;
     int parent_fd;
     bool child_active;
@@ -300,6 +314,7 @@ class Plugin
     size_t nleft;
     char *ptr;
     bool raw_ignored;
+    bool permanent_shutdown_;
     set<string> missing_inputs;
     rc_ptr<StreamProcessorSpec> spspec;
 
@@ -325,7 +340,7 @@ class Plugin
       shutdown_requested(false), restart_requested(false), read_timer(read_timeout, 0),
       start_retry_timer(start_retry, 0), shutdown_timer(shutdown_wait, 0),
       read_state(ReadInit), data_bytes(0), nread(0), nleft(0), ptr(NULL),
-      raw_ignored(false), spspec(spspec_init), name(name_init) {}
+      raw_ignored(false), permanent_shutdown_(false), spspec(spspec_init), name(name_init) {}
 
     ~Plugin()
       {
@@ -347,6 +362,28 @@ class Plugin
         shutdown_timer.reset();
         shutdown_requested = true;
         restart_requested = restart;
+      }
+
+    void update_cmdline(const string &new_cmd)
+      {
+        cmdline = new_cmd;
+        shutdown(true);
+      }
+
+    void permanently_disable()
+      {
+        permanent_shutdown_ = true;
+        shutdown(false);
+      }
+
+    bool is_permanently_disabled() const
+      {
+        return permanent_shutdown_;
+      }
+
+    const string &get_cmdline() const
+      {
+        return cmdline;
       }
 
     bool running()
@@ -540,7 +577,7 @@ bool Plugin::read(PluginPacketHeader &head, void *data)
       {
         if(pid <= 0)
           {
-            if(restart_requested || start_retry_timer.expired())
+            if(!permanent_shutdown_ && (restart_requested || start_retry_timer.expired()))
               {
                 restart_requested = false;
                 start();
@@ -1827,6 +1864,8 @@ rc_ptr<CfgElementMap> SeedlinkDef::start_children(ostream &cfglog,
             load_streams(*p, filters, sproc_defs);
       }
 
+    g_sproc_defs = sproc_defs;
+
     rc_ptr<CfgElementMap> elms = new CfgElementMap;
     elms->add_item(PluginDef("plugin", sproc_defs));
     elms->add_item(StationDef("station", sproc_defs, ip_trusted, ip_access));
@@ -1848,20 +1887,196 @@ void configure_seedlink(const string &config_file)
   }
 
 //*****************************************************************************
+// Hot-reload support: scan only the plugin stanzas, diff, apply changes
+//*****************************************************************************
+
+struct PluginParams
+  {
+    string cmd;
+    int timeout;
+    int start_retry;
+    int shutdown_wait;
+    string sproc_name;
+  };
+
+// Collects plugin stanzas into a provided map without touching the global
+// plugins list or any server-wide state.
+class PluginParamsCollector: public CfgElement
+  {
+  private:
+    map<string, PluginParams> &result;
+    string plugin_name;
+    PluginParams params;
+    set<string> seen;
+
+  public:
+    PluginParamsCollector(map<string, PluginParams> &r):
+      CfgElement("plugin"), result(r) {}
+
+    rc_ptr<CfgAttributeMap> start_attributes(ostream &cfglog,
+      const string &name) override
+      {
+        if(seen.count(name))
+          {
+            cfglog << "plugin " << name << " is already defined" << endl;
+            return NULL;
+          }
+
+        plugin_name = name;
+        params.cmd = "";
+        params.sproc_name = "";
+        params.timeout = plugin_timeout;
+        params.start_retry = plugin_start_retry;
+        params.shutdown_wait = plugin_shutdown_wait;
+
+        rc_ptr<CfgAttributeMap> atts = new CfgAttributeMap;
+        atts->add_item(StringAttribute("cmd", params.cmd));
+        atts->add_item(IntAttribute("timeout", params.timeout, 0, IntAttribute::lower_bound));
+        atts->add_item(IntAttribute("start_retry", params.start_retry, 0, IntAttribute::lower_bound));
+        atts->add_item(IntAttribute("shutdown_wait", params.shutdown_wait, 0, IntAttribute::lower_bound));
+        atts->add_item(StringAttribute("proc", params.sproc_name));
+        return atts;
+      }
+
+    void end_attributes(ostream &cfglog) override
+      {
+        if(params.cmd.empty())
+          {
+            cfglog << "Command was not specified for plugin " << plugin_name << endl;
+            return;
+          }
+
+        result[plugin_name] = params;
+        seen.insert(plugin_name);
+      }
+  };
+
+// Matches the [seedlink] section, absorbs global attributes silently (returns
+// NULL from start_attributes so they are skipped without warnings), and
+// exposes only the plugin sub-elements for collection.
+class PluginScanDef: public CfgElement
+  {
+  private:
+    map<string, PluginParams> &result;
+    bool &found;
+
+  public:
+    PluginScanDef(bool &found_init, map<string, PluginParams> &r):
+      CfgElement("section"), result(r), found(found_init) {}
+
+    rc_ptr<CfgAttributeMap> start_attributes(ostream &cfglog,
+      const string &name) override
+      {
+        if(strcasecmp(daemon_name.c_str(), name.c_str())) return NULL;
+        found = true;
+        return NULL;  // silently absorb section-level attributes
+      }
+
+    rc_ptr<CfgElementMap> start_children(ostream &cfglog,
+      const string &name) override
+      {
+        if(strcasecmp(daemon_name.c_str(), name.c_str())) return NULL;
+        rc_ptr<CfgElementMap> elms = new CfgElementMap;
+        elms->add_item(PluginParamsCollector(result));
+        return elms;
+      }
+  };
+
+bool load_plugin_params(const string &config_file,
+  map<string, PluginParams> &params)
+  {
+    bool found = false;
+    try
+      {
+        read_config_ini(config_file, PluginScanDef(found, params));
+      }
+    catch(exception &e)
+      {
+        logs(LOG_ERR) << "hot reload: " << e.what() << endl;
+        return false;
+      }
+    return found;
+  }
+
+void reload_plugins()
+  {
+    map<string, PluginParams> new_params;
+    if(!load_plugin_params(config_file_path, new_params))
+      {
+        logs(LOG_ERR) << "hot reload failed; plugin configuration unchanged" << endl;
+        return;
+      }
+
+    list<rc_ptr<Plugin> >::iterator p;
+    for(p = plugins.begin(); p != plugins.end(); ++p)
+      {
+        map<string, PluginParams>::iterator it = new_params.find((*p)->name);
+        if(it == new_params.end())
+          {
+            logs(LOG_NOTICE) << "[" << (*p)->name << "] hot reload: removing plugin" << endl;
+            (*p)->permanently_disable();
+          }
+        else if(it->second.cmd != (*p)->get_cmdline())
+          {
+            logs(LOG_NOTICE) << "[" << (*p)->name << "] hot reload: restarting (cmd changed)" << endl;
+            (*p)->update_cmdline(it->second.cmd);
+            new_params.erase(it);
+          }
+        else
+          {
+            new_params.erase(it);  // unchanged, already running
+          }
+      }
+
+    map<string, PluginParams>::iterator it;
+    for(it = new_params.begin(); it != new_params.end(); ++it)
+      {
+        const string &pname = it->first;
+        const PluginParams &pp = it->second;
+
+        rc_ptr<StreamProcessorSpec> spspec;
+        if(!pp.sproc_name.empty())
+          {
+            spspec = get_object(g_sproc_defs, pp.sproc_name);
+            if(spspec == NULL)
+              {
+                logs(LOG_ERR) << "[" << pname << "] hot reload: stream processor '"
+                  << pp.sproc_name << "' not found; skipping" << endl;
+                continue;
+              }
+          }
+
+        logs(LOG_NOTICE) << "[" << pname << "] hot reload: adding new plugin" << endl;
+        rc_ptr<Plugin> plugin = new Plugin(pname, pp.cmd, pp.timeout,
+          pp.start_retry, pp.shutdown_wait, spspec);
+        plugins.push_back(plugin);
+        plugin->start();
+      }
+  }
+
+//*****************************************************************************
 // IOHandler
 //*****************************************************************************
 
 volatile sig_atomic_t terminate_proc = 0;
 volatile sig_atomic_t restart_proc = 0;
+volatile sig_atomic_t reload_config = 0;
 
 void int_handler(int sig)
   {
     terminate_proc = 1;
   }
 
+// SIGUSR1: restart all plugins unconditionally (previous SIGHUP behaviour)
 void restart_handler(int sig)
   {
     restart_proc = 1;
+  }
+
+// SIGHUP: hot-reload — re-parse plugin stanzas, start/stop/restart only what changed
+void reload_handler(int sig)
+  {
+    reload_config = 1;
   }
 
 
@@ -1884,21 +2099,26 @@ bool IOHandler::operator()(Fdset &fds)
     list<rc_ptr<Plugin> >::iterator p;
     rc_ptr<Station> st;
 
+    if(reload_config && !terminating)
+      {
+        reload_config = 0;
+        reload_plugins();
+      }
+
     if((terminate_proc || restart_proc) && !terminating)
       {
-        if ( restart_proc )
-            logs(LOG_NOTICE) << "restarting plugins" << endl;
-        if ( terminate_proc )
+        if(restart_proc)
+            logs(LOG_NOTICE) << "restarting all plugins" << endl;
+        if(terminate_proc)
             logs(LOG_NOTICE) << "terminating program" << endl;
 
         for(p = plugins.begin(); p != plugins.end(); ++p)
             (*p)->shutdown(restart_proc != 0);
 
-        if ( terminate_proc )
+        if(terminate_proc)
             terminating = true;
 
-        // Set back restart_proc to avoid restarting in the next call
-        if ( restart_proc ) restart_proc = 0;
+        if(restart_proc) restart_proc = 0;
       }
 
     time_t curtime = time(NULL);
@@ -1980,7 +2200,8 @@ bool IOHandler::operator()(Fdset &fds)
         if((*p)->active()) fds.set_read((*p)->fd());
         else fds.clear_read((*p)->fd());
 
-        if(terminating && !(*p)->running()) shutdown_list.push_back(p);
+        if((terminating || (*p)->is_permanently_disabled()) && !(*p)->running())
+            shutdown_list.push_back(p);
       }
 
     last_plugin_check = curtime;
@@ -2079,6 +2300,8 @@ try
           }
       }
 
+    config_file_path = config_file;
+
     struct sigaction sa;
     sa.sa_handler = int_handler;
     sa.sa_flags = SA_RESTART;
@@ -2086,10 +2309,15 @@ try
     N(sigaction(SIGINT, &sa, NULL));
     N(sigaction(SIGTERM, &sa, NULL));
 
-    sa.sa_handler = restart_handler;
+    sa.sa_handler = reload_handler;
     sa.sa_flags = SA_RESTART;
     N(sigemptyset(&sa.sa_mask));
     N(sigaction(SIGHUP, &sa, NULL));
+
+    sa.sa_handler = restart_handler;
+    sa.sa_flags = SA_RESTART;
+    N(sigemptyset(&sa.sa_mask));
+    N(sigaction(SIGUSR1, &sa, NULL));
 
     sa.sa_handler = SIG_IGN;
     N(sigaction(SIGPIPE, &sa, NULL));
